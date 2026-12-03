@@ -1,0 +1,330 @@
+name: RI targeted Windows qualification
+
+# This workflow executes in the evidence repository so durable public-safe
+# receipts are released here instead of relying on private RI artifact quota.
+# The RI checkout is always pinned to an exact source SHA.
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: Private RI repository to qualify
+        required: true
+        default: vanderpol/scap-ng-ri
+        type: string
+      source_sha:
+        description: Exact RI commit, branch, or tag to qualify
+        required: true
+        type: string
+      qualification_id:
+        description: Safe unique identifier for the immutable evidence release
+        required: true
+        default: windows-wmi
+        type: string
+      run_shared_windows_tests:
+        description: Run the bounded shared Windows regression slice
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ri-windows-qualification-${{ inputs.source_sha }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    outputs:
+      release_tag: ${{ steps.identity.outputs.release_tag }}
+      reviewed_sha: ${{ steps.identity.outputs.reviewed_sha }}
+    env:
+      SOURCE_REPO: ${{ inputs.source_repo }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      QUALIFICATION_ID: ${{ inputs.qualification_id }}
+      GOTOOLCHAIN: local
+      GOPROXY: 'off'
+      GOSUMDB: 'off'
+      GOMAXPROCS: '2'
+    steps:
+      - name: Check private RI read credential
+        shell: powershell
+        env:
+          RI_READ_TOKEN: ${{ secrets.RI_READ_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RI_READ_TOKEN)) {
+            throw 'Configure the RI_READ_TOKEN repository secret before dispatching this workflow.'
+          }
+
+      - name: Checkout exact private RI source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.RI_READ_TOKEN }}
+          path: ri
+          persist-credentials: false
+          fetch-depth: 1
+
+      - id: identity
+        name: Verify source identity and create immutable evidence ID
+        shell: powershell
+        working-directory: ri
+        run: |
+          if ($env:SOURCE_REPO -ne 'vanderpol/scap-ng-ri') { throw 'Only the RI repository is admitted.' }
+          $actual = (git rev-parse HEAD).Trim()
+          if ($actual -ne $env:SOURCE_SHA) { throw "Source SHA mismatch: $actual != $env:SOURCE_SHA" }
+          if ($env:QUALIFICATION_ID -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') { throw 'Invalid qualification_id.' }
+          $tag = 'ri-windows-' + $env:QUALIFICATION_ID + '-' + $env:GITHUB_RUN_ID
+          "reviewed_sha=$actual" >> $env:GITHUB_OUTPUT
+          "release_tag=$tag" >> $env:GITHUB_OUTPUT
+          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\ri-windows" -Force | Out-Null
+          [ordered]@{
+            format = 'scap-ng-ri-evidence-workflow/1'
+            source_repo = $env:SOURCE_REPO
+            source_sha = $actual
+            evidence_repo = $env:GITHUB_REPOSITORY
+            workflow_run = $env:GITHUB_RUN_ID
+            runner = $env:RUNNER_NAME
+            qualification_id = $env:QUALIFICATION_ID
+            release_tag = $tag
+          } | ConvertTo-Json | Set-Content "$env:RUNNER_TEMP\ri-windows\checkout.json" -Encoding UTF8
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Verify Go toolchain and module closure
+        shell: powershell
+        working-directory: ri
+        run: |
+          go version | Tee-Object "$env:RUNNER_TEMP\ri-windows\go-version.txt"
+          if ((go env GOVERSION).Trim() -ne 'go1.27.4') { throw 'Unexpected Go toolchain.' }
+          $env:GOPROXY = 'https://proxy.golang.org'
+          $env:GOSUMDB = 'sum.golang.org'
+          go mod download
+          if ($LASTEXITCODE -ne 0) { throw 'go mod download failed' }
+          go mod verify
+          if ($LASTEXITCODE -ne 0) { throw 'go mod verify failed' }
+          $env:GOPROXY = 'off'
+          $env:GOSUMDB = 'off'
+
+      - name: Record hosted runner authority
+        shell: powershell
+        run: |
+          whoami /all | Out-File "$env:RUNNER_TEMP\ri-windows\elevated-token.txt" -Encoding UTF8
+          Get-CimInstance Win32_OperatingSystem |
+            Select-Object Caption,Version,BuildNumber,OSArchitecture,LastBootUpTime |
+            ConvertTo-Json | Set-Content "$env:RUNNER_TEMP\ri-windows\host.json" -Encoding UTF8
+
+      - name: Elevated WMI qualification
+        continue-on-error: true
+        shell: powershell
+        working-directory: ri
+        run: |
+          $out = "$env:RUNNER_TEMP\ri-windows\elevated-wmi"
+          try {
+            & .\tools\Qualify-WindowsWmi.ps1 -OutputDirectory $out
+            $code = $LASTEXITCODE
+          } catch {
+            New-Item -ItemType Directory -Path $out -Force | Out-Null
+            $_ | Out-String | Set-Content "$out\failure.txt" -Encoding UTF8
+            $code = 1
+          }
+          "exit_code=$code" | Set-Content "$out\exit-code.txt" -Encoding UTF8
+          exit 0
+
+      - name: Distinct standard-user WMI qualification
+        continue-on-error: true
+        shell: powershell
+        working-directory: ri
+        run: |
+          $out = "$env:RUNNER_TEMP\ri-windows\standard-wmi"
+          try {
+            & .\tools\windows-qualification\standard-wmi.ps1 -OutputDirectory $out
+            $code = $LASTEXITCODE
+          } catch {
+            New-Item -ItemType Directory -Path $out -Force | Out-Null
+            $_ | Out-String | Set-Content "$out\failure.txt" -Encoding UTF8
+            $code = 1
+          }
+          "exit_code=$code" | Set-Content "$out\exit-code.txt" -Encoding UTF8
+          exit 0
+
+      - name: Shared Windows regression slice
+        if: ${{ inputs.run_shared_windows_tests }}
+        continue-on-error: true
+        shell: powershell
+        working-directory: ri
+        run: |
+          $out = "$env:RUNNER_TEMP\ri-windows\shared-tests"
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          go test -count=1 -timeout=180s ./internal/winworker ./internal/winwmi 2>&1 |
+            Tee-Object "$out\worker-wmi.log"
+          $code = $LASTEXITCODE
+          go test -count=1 -timeout=180s ./runtimecore -run '^Test(WMI|WindowsRegistryStringTrailingPadding|CurrentControlSet)' 2>&1 |
+            Tee-Object "$out\runtime-windows.log"
+          if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+          "exit_code=$code" | Set-Content "$out\exit-code.txt" -Encoding UTF8
+          exit 0
+
+      - name: Build public-safe evidence bundle
+        if: always()
+        shell: powershell
+        working-directory: ri
+        run: |
+          $root = "$env:RUNNER_TEMP\ri-windows"
+          $public = "$root\public"
+          New-Item -ItemType Directory -Path $public -Force | Out-Null
+          $skip = @('elevated-token.txt','token.txt','authority.json','standard-authority.json','failure.txt')
+          $files = @(Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object {
+            $_.FullName -notlike "$public\*" -and $_.Extension -notin @('.exe','.dll') -and $_.Name -notin $skip
+          })
+          foreach ($file in $files) {
+            $relative = $file.FullName.Substring($root.Length + 1)
+            $destination = Join-Path $public $relative
+            New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
+            Copy-Item -LiteralPath $file.FullName -Destination $destination -Force
+          }
+          $bad = @()
+          foreach ($file in (Get-ChildItem -LiteralPath $root -Recurse -Filter exit-code.txt -File)) {
+            if ((Get-Content -LiteralPath $file.FullName -Raw).Trim() -ne 'exit_code=0') { $bad += $file.FullName.Substring($root.Length + 1) }
+          }
+          $status = if ($bad.Count -eq 0) { 'pass' } else { 'fail' }
+          $safeFiles = @(Get-ChildItem -LiteralPath $public -Recurse -File)
+          $entries = @($safeFiles | ForEach-Object {
+            $h = Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256
+            [ordered]@{ path=$_.FullName.Substring($public.Length + 1); sha256=$h.Hash; bytes=$_.Length }
+          })
+          [ordered]@{
+            format = 'scap-ng-ri-windows-public-evidence/1'
+            status = $status
+            source_repo = $env:SOURCE_REPO
+            reviewed_sha = (git rev-parse HEAD).Trim()
+            go_version = 'go1.27.4'
+            authority_lanes = @('hosted runner token','distinct local standard user')
+            host_qualification = 'GitHub-hosted Windows 2025 only; not target-host equivalent'
+            canonical_items = 'not_available: current WMI qualification entrypoint does not expose engine sink Items'
+            raw_worker_responses = 'not_available: raw frames are not published by this safe bundle'
+            public_redactions = @('tokens','account SIDs','executable binaries','failure stack paths')
+            failed_steps = $bad
+            files = $entries
+          } | ConvertTo-Json -Depth 10 | Set-Content "$public\manifest.json" -Encoding UTF8
+          $sum = @($entries | ForEach-Object { "$($_.sha256)  $($_.path)" })
+          $sum | Set-Content "$public\SHA256SUMS" -Encoding UTF8
+          $zip = "$root\windows-qualification-public.zip"
+          Compress-Archive -Path "$public\*" -DestinationPath $zip -Force
+          $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$zipHash  windows-qualification-public.zip" | Set-Content "$root\windows-qualification-public.zip.sha256" -Encoding ASCII
+
+      - name: Publish immutable public-safe evidence release
+        if: ${{ always() && steps.identity.outcome == 'success' }}
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ steps.identity.outputs.release_tag }}'
+          gh release create $tag `
+            "$env:RUNNER_TEMP\ri-windows\windows-qualification-public.zip" `
+            "$env:RUNNER_TEMP\ri-windows\windows-qualification-public.zip.sha256" `
+            --repo $env:GITHUB_REPOSITORY --prerelease --target $env:GITHUB_SHA `
+            --title "RI Windows qualification $tag" `
+            --notes "Public-safe, redacted qualification summary. Source SHA: ${{ steps.identity.outputs.reviewed_sha }}. Canonical Items and raw worker frames are explicitly unavailable in this run. Hosted-runner evidence is not target-host qualification."
+
+  linux-replay:
+    if: always()
+    needs: windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      SOURCE_REPO: ${{ inputs.source_repo }}
+      SOURCE_SHA: ${{ needs.windows.outputs.reviewed_sha || inputs.source_sha }}
+      RELEASE_TAG: ${{ needs.windows.outputs.release_tag }}
+      GOTOOLCHAIN: local
+      GOPROXY: 'off'
+      GOSUMDB: 'off'
+      GOMAXPROCS: '2'
+    steps:
+      - name: Checkout exact RI source for portable replay
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ needs.windows.outputs.reviewed_sha || inputs.source_sha }}
+          token: ${{ secrets.RI_READ_TOKEN }}
+          path: ri
+          persist-credentials: false
+          fetch-depth: 1
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Download and verify Windows public-safe release
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/windows-release"
+          if [ -n "$RELEASE_TAG" ]; then
+            GH_TOKEN="$GH_TOKEN" gh release download "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/windows-release"
+            cd "$RUNNER_TEMP/windows-release"
+            sha256sum -c windows-qualification-public.zip.sha256
+            unzip -q windows-qualification-public.zip -d extracted
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Run portable evaluator regression and write replay receipt
+        shell: bash
+        working-directory: ri
+        run: |
+          set -eu
+          export GOPROXY=https://proxy.golang.org
+          export GOSUMDB=sum.golang.org
+          go mod download
+          go mod verify
+          export GOPROXY=off
+          export GOSUMDB=off
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'windows-release'
+          actual = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          manifest = root / 'extracted' / 'manifest.json'
+          if manifest.is_file():
+              public = json.loads(manifest.read_text())
+              verified = public.get('reviewed_sha') == actual
+              reason = public.get('canonical_items')
+          else:
+              verified = False
+              reason = 'Windows public-safe release unavailable; evidence publication or source checkout failed'
+          receipt = {
+              'format': 'scap-ng-ri-windows-linux-replay/1',
+              'reviewed_sha': actual,
+              'windows_release_verified': verified,
+              'canonical_items_replayed': 0,
+              'status': 'held',
+              'reason': reason,
+              'qualification_boundary': 'portable evaluator regression only',
+          }
+          out = root / 'linux-replay.json'
+          out.write_text(json.dumps(receipt, indent=2) + '\n')
+          PY
+          go test -count=1 ./evaluate ./evidence
+
+      - name: Attach Linux replay receipt to immutable release
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          if [ -n "$RELEASE_TAG" ] && [ -f "$RUNNER_TEMP/windows-release/linux-replay.json" ]; then
+            GH_TOKEN="$GH_TOKEN" gh release upload "$RELEASE_TAG" \
+              "$RUNNER_TEMP/windows-release/linux-replay.json" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
