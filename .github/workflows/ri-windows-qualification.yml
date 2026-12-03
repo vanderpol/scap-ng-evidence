@@ -6,11 +6,6 @@ name: RI targeted Windows qualification
 on:
   workflow_dispatch:
     inputs:
-      source_repo:
-        description: Private RI repository to qualify
-        required: true
-        default: vanderpol/scap-ng-ri
-        type: string
       source_sha:
         description: Exact RI commit, branch, or tag to qualify
         required: true
@@ -41,7 +36,7 @@ jobs:
       release_tag: ${{ steps.identity.outputs.release_tag }}
       reviewed_sha: ${{ steps.identity.outputs.reviewed_sha }}
     env:
-      SOURCE_REPO: ${{ inputs.source_repo }}
+      SOURCE_REPO: vanderpol/scap-ng-ri
       SOURCE_SHA: ${{ inputs.source_sha }}
       QUALIFICATION_ID: ${{ inputs.qualification_id }}
       GOTOOLCHAIN: local
@@ -61,7 +56,7 @@ jobs:
       - name: Checkout exact private RI source
         uses: actions/checkout@v4
         with:
-          repository: ${{ inputs.source_repo }}
+          repository: vanderpol/scap-ng-ri
           ref: ${{ inputs.source_sha }}
           token: ${{ secrets.RI_READ_TOKEN }}
           path: ri
@@ -73,7 +68,7 @@ jobs:
         shell: powershell
         working-directory: ri
         run: |
-          if ($env:SOURCE_REPO -ne 'vanderpol/scap-ng-ri') { throw 'Only the RI repository is admitted.' }
+          if ($env:SOURCE_SHA -notmatch '^[0-9a-fA-F]{40}$') { throw 'source_sha must be an exact 40-hex commit.' }
           $actual = (git rev-parse HEAD).Trim()
           if ($actual -ne $env:SOURCE_SHA) { throw "Source SHA mismatch: $actual != $env:SOURCE_SHA" }
           if ($env:QUALIFICATION_ID -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') { throw 'Invalid qualification_id.' }
@@ -240,7 +235,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      SOURCE_REPO: ${{ inputs.source_repo }}
+      SOURCE_REPO: vanderpol/scap-ng-ri
       SOURCE_SHA: ${{ needs.windows.outputs.reviewed_sha || inputs.source_sha }}
       RELEASE_TAG: ${{ needs.windows.outputs.release_tag }}
       GOTOOLCHAIN: local
@@ -251,7 +246,7 @@ jobs:
       - name: Checkout exact RI source for portable replay
         uses: actions/checkout@v4
         with:
-          repository: ${{ inputs.source_repo }}
+          repository: vanderpol/scap-ng-ri
           ref: ${{ needs.windows.outputs.reviewed_sha || inputs.source_sha }}
           token: ${{ secrets.RI_READ_TOKEN }}
           path: ri
