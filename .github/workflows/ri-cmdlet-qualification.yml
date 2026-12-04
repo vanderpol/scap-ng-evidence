@@ -109,9 +109,10 @@ jobs:
           $fixtures = Join-Path $root 'fixtures'
           $module = Join-Path $fixtures 'RIQualification'
           New-Item -ItemType Directory -Path $bin,$module -Force | Out-Null
-          $psAssembly = Join-Path $PSHOME 'System.Management.Automation.dll'
-          $runtimeAssembly = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'System.Web.Extensions.dll'
-          if (-not (Test-Path -LiteralPath $runtimeAssembly)) { throw 'System.Web.Extensions.dll not found.' }
+          $psAssembly = [System.Management.Automation.PSObject].Assembly.Location
+          Add-Type -AssemblyName System.Web.Extensions
+          $runtimeAssembly = [System.Web.Script.Serialization.JavaScriptSerializer].Assembly.Location
+          if (-not (Test-Path -LiteralPath $psAssembly) -or -not (Test-Path -LiteralPath $runtimeAssembly)) { throw 'Required PowerShell assemblies not found.' }
           $fixtureSource = (Get-Content -LiteralPath 'tools/windows-qualification/cmdlet-supervised/Fixture.cs' -Raw)
           Add-Type -TypeDefinition $fixtureSource -ReferencedAssemblies @($psAssembly) -OutputAssembly (Join-Path $module 'RIQualification.dll') -OutputType Library
           Copy-Item -LiteralPath 'tools/windows-qualification/cmdlet-supervised/RIQualification.psd1' -Destination (Join-Path $module 'RIQualification.psd1')
