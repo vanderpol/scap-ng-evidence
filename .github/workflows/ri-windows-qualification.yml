@@ -229,6 +229,16 @@ jobs:
             --title "RI Windows qualification $tag" `
             --notes "Public-safe, redacted qualification summary. Source SHA: ${{ steps.identity.outputs.reviewed_sha }}. Canonical Items and raw worker frames are explicitly unavailable in this run. Hosted-runner evidence is not target-host qualification."
 
+      - name: Return native qualification status
+        if: always()
+        shell: powershell
+        run: |
+          $root = "$env:RUNNER_TEMP\ri-windows"
+          $bad = @(Get-ChildItem -LiteralPath $root -Recurse -Filter exit-code.txt -File | Where-Object {
+            (Get-Content -LiteralPath $_.FullName -Raw).Trim() -ne 'exit_code=0'
+          })
+          if ($bad.Count -gt 0) { exit 1 }
+
   linux-replay:
     if: always()
     needs: windows
@@ -269,7 +279,25 @@ jobs:
               --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/windows-release"
             cd "$RUNNER_TEMP/windows-release"
             sha256sum -c windows-qualification-public.zip.sha256
-            unzip -q windows-qualification-public.zip -d extracted
+            python3 - <<'PYZIP'
+          import os
+          from pathlib import Path
+          from zipfile import ZipFile
+          root = Path(os.environ["RUNNER_TEMP"]) / "windows-release"
+          destination = root / "extracted"
+          destination.mkdir(parents=True, exist_ok=True)
+          with ZipFile(root / "windows-qualification-public.zip") as archive:
+              for entry in archive.infolist():
+                  relative = Path(entry.filename.replace("\\", "/"))
+                  target = (destination / relative).resolve()
+                  if destination.resolve() not in target.parents and target != destination.resolve():
+                      raise SystemExit(f"unsafe archive path: {entry.filename}")
+                  if entry.is_dir():
+                      target.mkdir(parents=True, exist_ok=True)
+                  else:
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      target.write_bytes(archive.read(entry))
+          PYZIP
           fi
         env:
           GH_TOKEN: ${{ github.token }}
@@ -291,7 +319,7 @@ jobs:
           actual = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
           manifest = root / 'extracted' / 'manifest.json'
           if manifest.is_file():
-              public = json.loads(manifest.read_text())
+              public = json.loads(manifest.read_text(encoding='utf-8-sig'))
               verified = public.get('reviewed_sha') == actual
               reason = public.get('canonical_items')
           else:
