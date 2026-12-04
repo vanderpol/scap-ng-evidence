@@ -120,8 +120,11 @@ jobs:
           if (-not (Test-Path -LiteralPath (Join-Path $bin 'runtimecore-registry-qualification.exe'))) {
             'test binary missing' | Set-Content $log -Encoding UTF8; $code = 1
           } else {
-            & (Join-Path $bin 'runtimecore-registry-qualification.exe') '-test.v' '-test.count=1' '-test.timeout=180s' ("-test.run=$pattern") 2>&1 | Tee-Object $log
-            $code = $LASTEXITCODE
+            Push-Location (Join-Path (Get-Location) 'runtimecore')
+            try {
+              & (Join-Path $bin 'runtimecore-registry-qualification.exe') '-test.v' '-test.count=1' '-test.timeout=180s' ("-test.run=$pattern") 2>&1 | Tee-Object $log
+              $code = $LASTEXITCODE
+            } finally { Pop-Location }
           }
           "exit_code=$code" | Set-Content (Join-Path $root 'elevated-exit-code.txt') -Encoding UTF8
           exit 0
@@ -144,11 +147,14 @@ jobs:
             if (-not (Get-LocalGroupMember -Group $users | Where-Object { $_.SID.Value -eq $sid })) { Add-LocalGroupMember -Group $users -Member $account }
             icacls $root /grant ("*" + $sid + ':(OI)(CI)RX') | Out-Null
             if ($LASTEXITCODE -ne 0) { throw 'Could not grant standard-user read access.' }
+            $source = (Get-Location).Path
+            icacls $source /grant ("*" + $sid + ':(OI)(CI)RX') /T | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Could not grant standard-user source read access.' }
             icacls $results /grant ("*" + $sid + ':(OI)(CI)M') | Out-Null
             if ($LASTEXITCODE -ne 0) { throw 'Could not grant standard-user result access.' }
             $child = Join-Path $root 'run-standard-registry.ps1'
             @'
-          param([string]$Root,[string]$ExpectedSid,[string]$Log)
+          param([string]$Root,[string]$Source,[string]$ExpectedSid,[string]$Log)
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
           try {
@@ -161,6 +167,7 @@ jobs:
             'Verified distinct local nonadministrator identity, medium integrity' | Set-Content -LiteralPath $Log -Encoding UTF8
             $env:SCAP_NG_RI_NATIVE_WINDOWS_QUALIFY = '1'
             $pattern = '^(TestWindowsRegistryNativeExact|TestWindowsRegistryEvidenceDataIsRedacted|TestWindowsRegistryStartingKeyMatchesIndependentWalk|TestWindowsRegistryWalkContinuesPastBlockedBranch|TestWindowsRegistryPartialReceiptRequiresVerifiedWitness|TestNativeCurrentControlSetReadOnly|TestWindowsRegistryStringTrailingPadding|TestCurrentControlSetTarget)$'
+            Set-Location -LiteralPath (Join-Path $Source 'runtimecore')
             & (Join-Path $Root 'bin\runtimecore-registry-qualification.exe') '-test.v' '-test.count=1' '-test.timeout=180s' ("-test.run=$pattern") 2>&1 | Out-File -LiteralPath $Log -Append -Encoding UTF8
             if ($LASTEXITCODE -ne 0) { throw 'Standard Registry test suite failed.' }
             'STANDARD_TOKEN_REGISTRY_QUALIFICATION_PASS' | Add-Content -LiteralPath $Log -Encoding UTF8
@@ -168,7 +175,7 @@ jobs:
           '@ | Set-Content -LiteralPath $child -Encoding UTF8
             $credential = [pscredential]::new(($env:COMPUTERNAME + '\' + $user),$password)
             $log = Join-Path $results 'standard-registry.log'
-            $args = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$child,'-Root',$root,'-ExpectedSid',$sid,'-Log',$log)
+            $args = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$child,'-Root',$root,'-Source',$source,'-ExpectedSid',$sid,'-Log',$log)
             $proc = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Credential $credential -LoadUserProfile -WindowStyle Hidden -WorkingDirectory $root -ArgumentList $args -PassThru
             $null = $proc.Handle
             if (-not $proc.WaitForExit(300000)) { try { $proc.Kill() } catch {}; throw 'Standard Registry qualification timed out.' }
