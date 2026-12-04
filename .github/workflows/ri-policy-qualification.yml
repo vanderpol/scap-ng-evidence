@@ -140,10 +140,10 @@ jobs:
           $password = ConvertTo-SecureString ('R!a9' + [guid]::NewGuid().ToString('N') + 'Z#7') -AsPlainText -Force
           $created = $false; $proc = $null
           try {
-            $policy = New-LocalUser -Name $user -Password $password -Description 'Disposable RI Password Policy qualification policy'
-            $created = $true; $sid = $policy.SID.Value
+            $account = New-LocalUser -Name $user -Password $password -Description 'Disposable RI Password Policy qualification policy'
+            $created = $true; $sid = $account.SID.Value
             $users = Get-LocalGroup -SID 'S-1-5-32-545'
-            if (-not (Get-LocalGroupMember -Group $users | Where-Object { $_.SID.Value -eq $sid })) { Add-LocalGroupMember -Group $users -Member $policy }
+            if (-not (Get-LocalGroupMember -Group $users | Where-Object { $_.SID.Value -eq $sid })) { Add-LocalGroupMember -Group $users -Member $account }
             icacls $root /grant ("*" + $sid + ':(OI)(CI)RX') | Out-Null
             if ($LASTEXITCODE -ne 0) { throw 'Could not grant standard-user read access.' }
             icacls $results /grant ("*" + $sid + ':(OI)(CI)M') | Out-Null
@@ -178,6 +178,7 @@ jobs:
             Copy-Item -LiteralPath $log -Destination (Join-Path $root 'standard-policy.log') -Force
             'exit_code=0' | Set-Content (Join-Path $root 'standard-exit-code.txt') -Encoding UTF8
           } catch {
+            Write-Host ('standard_parent_failure_type=' + $_.Exception.GetType().FullName)
             $_ | Out-String | Set-Content (Join-Path $root 'standard-failure.txt') -Encoding UTF8
             'exit_code=1' | Set-Content (Join-Path $root 'standard-exit-code.txt') -Encoding UTF8
           } finally {
@@ -201,7 +202,7 @@ jobs:
           $status = if ($bad.Count -eq 0) { 'pass' } else { 'fail' }
           $safe = @(Get-ChildItem -LiteralPath $public -Recurse -File)
           $entries = @($safe | ForEach-Object { $h = Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256; [ordered]@{ path=$_.FullName.Substring($public.Length + 1); sha256=$h.Hash; bytes=$_.Length } })
-          [ordered]@{ format='scap-ng-ri-policy-public-evidence/1'; status=$status; source_repo=$env:SOURCE_REPO; reviewed_sha=(git rev-parse HEAD).Trim(); go_version='go1.27.4'; authority_lanes=@('hosted runner token','distinct local standard user'); host_qualification='GitHub-hosted Windows 2025 only; not target-host equivalent'; canonical_items='not_available: current Password Policy qualification entrypoint does not expose engine sink Items'; raw_worker_responses='not_applicable: policy acquisition is in-process native collection'; public_redactions=@('tokens','tokens','executable binaries','failure stack paths'); failed_steps=@($bad | ForEach-Object { $_.FullName.Substring($root.Length + 1) }); files=$entries } |
+          [ordered]@{ format='scap-ng-ri-policy-public-evidence/1'; status=$status; source_repo=$env:SOURCE_REPO; reviewed_sha=(git rev-parse HEAD).Trim(); go_version='go1.27.4'; authority_lanes=@('hosted runner token','distinct local standard user'); host_qualification='GitHub-hosted Windows 2025 only; not target-host equivalent'; canonical_items='not_available: current Password Policy qualification entrypoint does not expose engine sink Items'; raw_worker_responses='not_applicable: policy acquisition is in-process native collection'; public_redactions=@('tokens','executable binaries','failure stack paths'); failed_steps=@($bad | ForEach-Object { $_.FullName.Substring($root.Length + 1) }); files=$entries } |
             ConvertTo-Json -Depth 10 | Set-Content (Join-Path $public 'manifest.json') -Encoding UTF8
           @($entries | ForEach-Object { "$($_.sha256)  $($_.path)" }) | Set-Content (Join-Path $public 'SHA256SUMS') -Encoding UTF8
           $zip = Join-Path $root 'policy-qualification-public.zip'; Compress-Archive -Path (Join-Path $public '*') -DestinationPath $zip -Force; $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant(); "$hash  policy-qualification-public.zip" | Set-Content (Join-Path $root 'policy-qualification-public.zip.sha256') -Encoding ASCII
